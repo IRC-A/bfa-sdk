@@ -2825,6 +2825,7 @@ def create_gateway_app(config: BFAConfig = None) -> FastAPI:
     @app.post("/invoke")
     async def invoke(
         query: str, 
+        target_node: Optional[str] = None,
         payload: Dict[str, Any] = None,
         authorization: Optional[str] = Header(None, alias="Authorization"),
         x_channels: Optional[str] = Header(None, alias="x-channels"),
@@ -2871,21 +2872,44 @@ def create_gateway_app(config: BFAConfig = None) -> FastAPI:
         if not caller_channels:
             caller_channels = ["#public"]
 
-        req_threshold = payload.get("threshold") if (payload and payload.get("threshold") is not None) else CONFIG.semantic_threshold
-        result = ROUTER.resolve(
-            query, 
-            threshold=req_threshold, 
-            filter_type="agent",
-            agent_channels=caller_channels,
-            exclude_node_id=caller_id
-        )
-        best = result.get("best")
+        # Fast-Path directed target_node (§4.3 IRC-A)
+        target_direct = target_node or (payload.get("target_node") if payload else None)
+        best = None
+        if target_direct:
+            if ROUTER and target_direct in ROUTER.registry:
+                best = {
+                    "skill": target_direct,
+                    "data": ROUTER.registry[target_direct]
+                }
+            elif target_direct in REGISTERED_NODES:
+                node_data = dict(REGISTERED_NODES[target_direct])
+                if not node_data.get("url") and ROUTER and target_direct in ROUTER.registry:
+                    node_data["url"] = ROUTER.registry[target_direct].get("url")
+                best = {
+                    "skill": target_direct,
+                    "data": node_data
+                }
+
+        if not best:
+            req_threshold = payload.get("threshold") if (payload and payload.get("threshold") is not None) else CONFIG.semantic_threshold
+            result = ROUTER.resolve(
+                query, 
+                threshold=req_threshold, 
+                filter_type="agent",
+                agent_channels=caller_channels,
+                exclude_node_id=caller_id
+            )
+            best = result.get("best")
         
         if not best:
             raise HTTPException(status_code=404, detail=f"No matching agent found above threshold {req_threshold}.")
             
-        agent_url = best["data"]["url"]
         target_node_id = best.get("skill") or best.get("data", {}).get("node_id") or "agent"
+        agent_url = best.get("data", {}).get("url")
+        if not agent_url and ROUTER and target_node_id in ROUTER.registry:
+            agent_url = ROUTER.registry[target_node_id].get("url")
+        if not agent_url:
+            raise HTTPException(status_code=502, detail=f"Target agent {target_node_id} has no registered URL")
         
         # Retrieve prompt_hash if registered for target node
         target_prompt_hash = REGISTERED_NODES.get(target_node_id, {}).get("prompt_hash")

@@ -12,9 +12,9 @@ services:
     env_file:
       - .env
     environment:
-      # Enable OpenAI embeddings for semantic FAISS search
+      # Enable Local/Mock embeddings for semantic FAISS search (offline / no external quota limit)
       - BFA_USE_MOCK_EMBEDDINGS=false
-      - BFA_USE_OPENAI_EMBEDDINGS=true
+      - BFA_USE_OPENAI_EMBEDDINGS=false
       - BFA_REGISTRY_DB_PATH=/app/data/bfa_registry_db.json
       - BFA_ENABLE_ACTIVE_PRUNING=false
     volumes:
@@ -23,6 +23,7 @@ services:
       - ./irca_sdk:/app/irca_sdk
       - ./bfa_sdk:/app/bfa_sdk
       - ./poc:/app/poc
+      - /Users/sandrogarcia/GitRespos/BFA-Gateway/bfa_gateway:/app/bfa_gateway
     networks:
       - hos_network
       - irca
