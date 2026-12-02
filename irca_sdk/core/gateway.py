@@ -2824,6 +2824,7 @@ def create_gateway_app(config: BFAConfig = None) -> FastAPI:
 
     @app.post("/invoke")
     async def invoke(
+        request: Request,
         query: str, 
         target_node: Optional[str] = None,
         payload: Dict[str, Any] = None,
@@ -2937,6 +2938,9 @@ def create_gateway_app(config: BFAConfig = None) -> FastAPI:
         )
 
         # 1. Translate the incoming payload to A2A SendMessage format
+        p_dict = payload if isinstance(payload, dict) else {}
+        p_params = p_dict.get("params") if isinstance(p_dict.get("params"), dict) else {}
+        ctx_id = str(p_dict.get("context_id") or p_dict.get("session_id") or p_params.get("session_id") or "bfa-session-id")
         a2a_payload = {
             "jsonrpc": "2.0",
             "method": "SendMessage",
@@ -2944,7 +2948,7 @@ def create_gateway_app(config: BFAConfig = None) -> FastAPI:
                 "message": {
                     "role": 1, # ROLE_USER
                     "message_id": "bfa-msg-id",
-                    "context_id": "bfa-session-id",
+                    "context_id": ctx_id,
                     "parts": [
                         {
                             "text": query
@@ -2952,13 +2956,63 @@ def create_gateway_app(config: BFAConfig = None) -> FastAPI:
                     ]
                 }
             },
-            "id": payload.get("id", 1) if payload else 1
+            "id": p_dict.get("id", 1)
         }
         
         # Add system log for Observability Console
         add_system_log("DISCOVERY", target_node_id, f"Resolved query '{query}' -> target '{target_node_id}' ({agent_url}). Mints DET token.")
 
-        # 2. Forward request to A2A Agent with Docker fallback
+        # 2. Forward request to A2A Agent with Docker fallback and multi-tenant header propagation
+        def _safe_header_val(val: Any) -> str:
+            s = str(val).strip()
+            try:
+                s.encode("ascii")
+                return s
+            except UnicodeEncodeError:
+                import urllib.parse
+                return urllib.parse.quote(s)
+
+        forward_headers = {
+            "A2A-Version": "1.0",
+            "x-det": det,
+            "Authorization": f"Bearer {det}"
+        }
+        fwd_tenant = (
+            request.headers.get("x-tenant-id")
+            or p_dict.get("tenant_id")
+            or p_dict.get("business_id")
+            or p_params.get("tenant_id")
+            or p_params.get("business_id")
+        )
+        fwd_prop = (
+            request.headers.get("x-property-id")
+            or request.headers.get("x-kamra-property")
+            or p_dict.get("property_id")
+            or p_dict.get("property")
+            or p_params.get("property_id")
+            or p_params.get("propertyId")
+        )
+        fwd_hotel = (
+            request.headers.get("x-hotel-id")
+            or p_dict.get("hotel_id")
+            or p_params.get("hotel_id")
+            or fwd_prop
+        )
+        fwd_group = (
+            request.headers.get("x-group-id")
+            or p_dict.get("group_id")
+            or p_params.get("group_id")
+        )
+        if fwd_tenant:
+            forward_headers["X-Tenant-ID"] = _safe_header_val(fwd_tenant)
+        if fwd_prop:
+            forward_headers["X-Property-ID"] = _safe_header_val(fwd_prop)
+            forward_headers["X-Kamra-Property"] = _safe_header_val(fwd_prop)
+        if fwd_hotel:
+            forward_headers["X-Hotel-ID"] = _safe_header_val(fwd_hotel)
+        if fwd_group:
+            forward_headers["X-Group-ID"] = _safe_header_val(fwd_group)
+
         target_urls = [agent_url]
         if os.path.exists("/.dockerenv") and ("127.0.0.1" in agent_url or "localhost" in agent_url):
             target_urls.append(agent_url.replace("127.0.0.1", "host.docker.internal").replace("localhost", "host.docker.internal"))
@@ -2973,11 +3027,7 @@ def create_gateway_app(config: BFAConfig = None) -> FastAPI:
                     response = await client.post(
                         t_url, 
                         json=a2a_payload,
-                        headers={
-                            "A2A-Version": "1.0",
-                            "x-det": det,
-                            "Authorization": f"Bearer {det}"
-                        }
+                        headers=forward_headers
                     )
                     response_json = response.json()
                     break
