@@ -2220,17 +2220,37 @@ def create_gateway_app(config: BFAConfig = None) -> FastAPI:
         req_candidates = candidates if candidates and candidates > 1 else payload.get("candidates", 1)
         req_filter_type = filter_type or payload.get("filter_type") or payload.get("type")
         req_prefer = prefer or payload.get("prefer") or "agent"
+        req_target_node = payload.get("target_node")
 
-        result = ROUTER.resolve(
-            actual_query, 
-            top_k=req_candidates,
-            threshold=req_threshold,
-            filter_type=req_filter_type,
-            prefer=req_prefer,
-            agent_channels=caller_channels, 
-            exclude_node_id=effective_exclude_id
-        )
-        best = result.get("best")
+        result = {"candidates": []}
+        best = None
+        if req_target_node and ROUTER and req_target_node in ROUTER.registry:
+            entry = ROUTER.registry[req_target_node]
+            entry_type = entry.get("type", "tool")
+            entry_channels = set(entry.get("channels") or ["#public"])
+            caller_ch_set = set(caller_channels or ["#public"])
+            if req_target_node in all_exclusions:
+                raise HTTPException(status_code=403, detail=f"Target capability '{req_target_node}' is excluded.")
+            if req_filter_type and entry_type != req_filter_type:
+                raise HTTPException(status_code=404, detail=f"Target capability '{req_target_node}' has type '{entry_type}', expected '{req_filter_type}'.")
+            if "#public" not in entry_channels and not (entry_channels & caller_ch_set):
+                raise HTTPException(status_code=403, detail=f"Caller '{caller_id}' lacks channel access to '{req_target_node}'.")
+            best = {"skill": req_target_node, "type": entry_type, "data": entry, "score": 1.0}
+            result = {"best": best, "candidates": [best]}
+        elif req_target_node:
+            add_system_log("DISCOVERY", caller_id, f"Directed discovery miss: target_node '{req_target_node}' is not registered.")
+            raise HTTPException(status_code=404, detail=f"Requested target_node '{req_target_node}' not found in registry.")
+        else:
+            result = ROUTER.resolve(
+                actual_query, 
+                top_k=req_candidates,
+                threshold=req_threshold,
+                filter_type=req_filter_type,
+                prefer=req_prefer,
+                agent_channels=caller_channels, 
+                exclude_node_id=effective_exclude_id
+            )
+            best = result.get("best")
         if not best:
             add_system_log("DISCOVERY", caller_id, f"Failed discovery: No capability found matching query '{actual_query}' above threshold {req_threshold}.")
             raise HTTPException(status_code=404, detail=f"No matching capability found above threshold {req_threshold}")
