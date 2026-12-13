@@ -2434,18 +2434,47 @@ def create_gateway_app(config: BFAConfig = None) -> FastAPI:
             
         effective_exclude_id = list(all_exclusions)
 
-        # Re-resolve capability or find direct tool match
+        # Re-resolve capability or find direct tool/node match
         target_item = None
         target_node_id = None
         target_type = "tool"
         permitted_action = tool_name
+        req_filter_type = payload.get("filter_type") or payload.get("type")
 
-        if intent:
+        def _is_channel_authorized(entry_channels):
+            item_ch = entry_channels or ["#public"]
+            norm_caller = {str(c).strip().lstrip("#").lower() for c in (caller_channels or []) if c}
+            norm_item = {str(c).strip().lstrip("#").lower() for c in item_ch if c}
+            item_is_public = not norm_item or "public" in norm_item
+            return item_is_public or bool(norm_caller.intersection(norm_item))
+
+        # 1. Direct lookup first when target_node or explicit tool_name is provided (Fast-Path)
+        direct_candidates = []
+        if payload.get("target_node"):
+            direct_candidates.append(str(payload.get("target_node")))
+        if tool_name and tool_name != "SendMessage" and str(tool_name) not in direct_candidates:
+            direct_candidates.append(str(tool_name))
+
+        for cand_id in direct_candidates:
+            if cand_id in ROUTER.registry and cand_id not in effective_exclude_id:
+                reg_entry = ROUTER.registry[cand_id]
+                reg_type = reg_entry.get("type", "tool")
+                if req_filter_type and reg_type != req_filter_type:
+                    continue
+                if _is_channel_authorized(reg_entry.get("channels", ["#public"])):
+                    target_item = reg_entry
+                    target_node_id = cand_id
+                    target_type = reg_type
+                    permitted_action = "SendMessage" if target_type == "agent" else reg_entry.get("name", cand_id)
+                    break
+
+        # 2. Semantic resolution via ROUTER.resolve if not directly matched
+        if not target_item and intent:
             req_threshold = payload.get("threshold") if payload.get("threshold") is not None else CONFIG.semantic_threshold
             result = ROUTER.resolve(
                 intent,
                 threshold=req_threshold,
-                filter_type=payload.get("filter_type"),
+                filter_type=req_filter_type,
                 prefer=payload.get("prefer", "agent"),
                 agent_channels=caller_channels,
                 exclude_node_id=effective_exclude_id
@@ -2456,16 +2485,6 @@ def create_gateway_app(config: BFAConfig = None) -> FastAPI:
                 target_type = best["type"]
                 target_item = best["data"]
                 permitted_action = "SendMessage" if target_type == "agent" else best["data"].get("name", target_node_id)
-
-        # Fallback: direct lookup if tool_name is provided
-        if not target_item and tool_name and tool_name in ROUTER.registry:
-            reg_entry = ROUTER.registry[tool_name]
-            node_channels = reg_entry.get("channels", ["#public"])
-            if any(ch in caller_channels for ch in node_channels):
-                target_item = reg_entry
-                target_node_id = tool_name
-                target_type = reg_entry.get("type", "tool")
-                permitted_action = "SendMessage" if target_type == "agent" else reg_entry.get("name", tool_name)
 
         if not target_item:
             add_system_log("AUTHORIZATION", caller_id, f"Authorization failed: No authorized capability matched intent '{intent}' / tool '{tool_name}'")
