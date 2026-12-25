@@ -339,6 +339,19 @@ async def discover_agents(endpoints: List[str], node_id: Optional[str] = None) -
     return registry
 
 
+def _normalize_channels(raw_channels: Any) -> Optional[List[str]]:
+    """Normalizes optional per-tool/per-capability channels into a non-empty list of strings."""
+    if not raw_channels:
+        return None
+    if isinstance(raw_channels, str):
+        items = [ch.strip() for ch in raw_channels.split(",") if ch.strip()]
+    elif isinstance(raw_channels, (list, tuple, set)):
+        items = [str(ch).strip() for ch in raw_channels if str(ch).strip()]
+    else:
+        return None
+    return items or None
+
+
 async def discover_tools(endpoints: List[str], node_id: Optional[str] = None) -> Dict[str, Any]:
     """
     Query MCP endpoints to extract metadata schemas.
@@ -372,8 +385,9 @@ async def discover_tools(endpoints: List[str], node_id: Optional[str] = None) ->
                         annotations = tool.get("annotations", {})
                         tags = annotations.get("tags", [])
                         examples = annotations.get("examples", [])
+                        tool_channels = _normalize_channels(tool.get("channels") or annotations.get("channels"))
                         
-                        registry[tool_name] = {
+                        entry = {
                             "type": "tool",
                             "server_url": working_url,
                             "name": tool_name,
@@ -383,6 +397,9 @@ async def discover_tools(endpoints: List[str], node_id: Optional[str] = None) ->
                             "tags": tags,
                             "examples": examples,
                         }
+                        if tool_channels:
+                            entry["channels"] = tool_channels
+                        registry[tool_name] = entry
                 except Exception as e:
                     print(f"BFA Discovery: Error parsing MCP tools from {url}: {e}")
     return registry
@@ -595,7 +612,7 @@ async def lifespan(app: FastAPI):
     for skill_id in agents:
         agents[skill_id]["channels"] = ["#public"]
     for tool_name in tools:
-        tools[tool_name]["channels"] = ["#public"]
+        tools[tool_name].setdefault("channels", ["#public"])
         
     ROUTER.update_registry(agents)
     ROUTER.update_registry(tools)
@@ -2227,13 +2244,15 @@ def create_gateway_app(config: BFAConfig = None) -> FastAPI:
         if req_target_node and ROUTER and req_target_node in ROUTER.registry:
             entry = ROUTER.registry[req_target_node]
             entry_type = entry.get("type", "tool")
-            entry_channels = set(entry.get("channels") or ["#public"])
-            caller_ch_set = set(caller_channels or ["#public"])
+            entry_channels = entry.get("channels") or ["#public"]
+            norm_entry_channels = {str(c).strip().lstrip("#").lower() for c in entry_channels if c}
+            norm_caller_channels = {str(c).strip().lstrip("#").lower() for c in (caller_channels or ["#public"]) if c}
             if req_target_node in all_exclusions:
                 raise HTTPException(status_code=403, detail=f"Target capability '{req_target_node}' is excluded.")
             if req_filter_type and entry_type != req_filter_type:
                 raise HTTPException(status_code=404, detail=f"Target capability '{req_target_node}' has type '{entry_type}', expected '{req_filter_type}'.")
-            if "#public" not in entry_channels and not (entry_channels & caller_ch_set):
+            item_is_public = not norm_entry_channels or "public" in norm_entry_channels
+            if not item_is_public and not norm_entry_channels.intersection(norm_caller_channels):
                 raise HTTPException(status_code=403, detail=f"Caller '{caller_id}' lacks channel access to '{req_target_node}'.")
             best = {"skill": req_target_node, "type": entry_type, "data": entry, "score": 1.0}
             result = {"best": best, "candidates": [best]}
@@ -2831,7 +2850,7 @@ def create_gateway_app(config: BFAConfig = None) -> FastAPI:
                 del ROUTER.registry[existing_id]
 
         for tool_name, new_item in new_tools.items():
-            new_tools[tool_name]["channels"] = channel_list
+            new_tools[tool_name]["channels"] = new_item.get("channels") or channel_list
             new_tools[tool_name]["node_id"] = target_id
             if payload and "precomputed_embeddings" in payload:
                 pre_embs = payload["precomputed_embeddings"]

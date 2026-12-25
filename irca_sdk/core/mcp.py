@@ -153,11 +153,13 @@ class IRCAMCP:
         description: str = None,
         tags: List[str] = None,
         examples: List[str] = None,
-        output_schema: Optional[Any] = None
+        output_schema: Optional[Any] = None,
+        channels: Optional[Union[List[str], str]] = None
     ):
         """
         Decorator to register a tool on the MCP instance.
-        Stores tags, examples, and output_schema metadata for vector search indexing and client validation.
+        Stores tags, examples, output_schema, and optional per-tool channels for vector search indexing,
+        fine-grained ACL masking, and client validation.
         Automatically injects offline DET validation if 'delegated_token' is expected in arguments.
         """
         def decorator(func: Callable):
@@ -178,12 +180,20 @@ class IRCAMCP:
                 eff_output_schema = eff_output_schema.schema()
 
             has_det = "delegated_token" in sig.parameters
-            self.tool_metadata[tool_name] = {
+            tool_meta = {
                 "tags": tags or [],
                 "examples": examples or [],
                 "output_schema": eff_output_schema or {},
                 "has_delegated_token": has_det
             }
+            if channels:
+                if isinstance(channels, str):
+                    norm_ch = [ch.strip() for ch in channels.split(",") if ch.strip()]
+                else:
+                    norm_ch = [str(ch).strip() for ch in channels if str(ch).strip()]
+                if norm_ch:
+                    tool_meta["channels"] = norm_ch
+            self.tool_metadata[tool_name] = tool_meta
             
             if has_det:
                 import functools
@@ -304,18 +314,25 @@ class IRCAMCP:
                 
                 meta = self.tool_metadata.get(tool.name, {"tags": [], "examples": [], "output_schema": {}})
                 out_schema = meta.get("output_schema", {})
-                
-                tools_list.append({
+                annotations = {
+                    "tags": meta.get("tags", []),
+                    "examples": meta.get("examples", [])
+                }
+                tool_channels = meta.get("channels")
+                if tool_channels:
+                    annotations["channels"] = list(tool_channels)
+
+                tool_entry = {
                     "name": tool.name,
                     "description": tool.description or "",
                     "inputSchema": input_schema,
                     "outputSchema": out_schema,
                     "output_schema": out_schema,
-                    "annotations": {
-                        "tags": meta.get("tags", []),
-                        "examples": meta.get("examples", [])
-                    }
-                })
+                    "annotations": annotations
+                }
+                if tool_channels:
+                    tool_entry["channels"] = list(tool_channels)
+                tools_list.append(tool_entry)
             return JSONResponse(tools_list)
         except Exception as e:
             return JSONResponse(

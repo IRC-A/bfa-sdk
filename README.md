@@ -209,6 +209,24 @@ You can manually register any agent or MCP server endpoint from your terminal:
 
 Once registered, the new capabilities will instantly become available for semantic routing queries through the gateway!
 
+### Per-Tool / Per-Capability Channel Masking (Fine-Grained ACLs)
+
+A single FastMCP server can host both public tools (e.g., `#public`) and restricted administrative tools (e.g., `#management`, `#employee`) without splitting into separate containers:
+
+```python
+@mcp_server.tool(
+    tags=["management"],
+    examples=["pause guest bot"],
+    channels=["#management", "#employee"],
+)
+async def set_guest_agent_status(business_id: str, enabled: bool) -> str:
+    ...
+```
+
+- **Inheritance rule:** Tools without an explicit `channels` declaration inherit the MCP server's `IRCA_CHANNELS`. Tools that declare `channels` (top-level or inside `annotations.channels` in `GET /tools`) restrict their visibility **exclusively** to those channels.
+- **Channel normalization:** Channel comparisons across `/discover` (directed and semantic), `/authorize`, and `ROUTER.resolve` normalize leading `#` prefixes and casing (e.g., `management` matches `#management`).
+- **Defense in depth:** Having `#public` on a caller token never grants access to private tools; callers without an overlapping channel receive `403`/`404` on `/discover` and cannot mint a DET via `/authorize`.
+
 ---
 
 ## Running the Demo

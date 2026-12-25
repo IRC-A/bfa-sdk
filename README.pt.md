@@ -209,6 +209,24 @@ Você pode registrar manualmente qualquer agente ou servidor MCP enviando uma re
 
 Uma vez registrado, as novas capacidades estarão disponíveis imediatamente para buscas e roteamento semântico através do gateway.
 
+### Mascaramento de Canais por Tool / Capacidade (ACLs granulares)
+
+Um mesmo servidor FastMCP pode expor ferramentas públicas (ex.: `#public`) e ferramentas administrativas privadas (ex.: `#gerencia`, `#employee`) sem precisar separá-las em contêineres distintos:
+
+```python
+@mcp_server.tool(
+    tags=["management"],
+    examples=["pausar bot de hóspedes"],
+    channels=["#gerencia", "#employee"],
+)
+async def set_guest_agent_status(business_id: str, enabled: bool) -> str:
+    ...
+```
+
+- **Regra de herança:** Tools sem `channels` próprios herdam o `IRCA_CHANNELS` do servidor MCP. Tools que declaram `channels` (na raiz ou em `annotations.channels` em `GET /tools`) restringem sua visibilidade **exclusivamente** a esses canais.
+- **Normalização de canais:** As comparações em `/discover` (direcionado e semântico), `/authorize` e `ROUTER.resolve` normalizam o prefixo `#` e maiúsculas/minúsculas (ex.: `gerencia` corresponde a `#gerencia`).
+- **Defesa em profundidade:** Possuir `#public` nunca concede acesso a tools privadas; chamadores sem canal em comum recebem `403`/`404` em `/discover` e não conseguem emitir um DET em `/authorize`.
+
 ---
 
 ## Execução do Demo

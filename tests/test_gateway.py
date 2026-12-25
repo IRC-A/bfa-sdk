@@ -581,3 +581,135 @@ def test_heartbeat_and_registration_caching(mock_discover_agents, mock_discover_
         assert gw.REGISTERED_NODES["cached_node"]["status"] == "healthy"
 
 
+def test_per_tool_channels_masking_and_hash_normalization(mock_gateway_setup):
+    """Per-tool channels isolate private tools on mixed MCP servers and normalize '#' prefixes."""
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    from cryptography.hazmat.primitives import serialization
+
+    def _mint_session_via_handshake(client, node_id: str, channels: list[str]) -> str:
+        priv = ed25519.Ed25519PrivateKey.generate()
+        pub_pem = priv.public_key().public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        ).decode("utf-8")
+        r_init = client.post("/register/init", json={"node_id": node_id, "channels": channels})
+        assert r_init.status_code == 200
+        sig = priv.sign(r_init.json()["challenge_bytes"].encode("utf-8"))
+        r_ver = client.post("/register/verify", json={
+            "node_id": node_id,
+            "signature": sig.hex(),
+            "public_key": pub_pem,
+        })
+        assert r_ver.status_code == 200
+        return r_ver.json()["session_token"]
+
+    config = BFAConfig()
+    app = create_gateway_app(config)
+
+    mixed_tools_payload = [
+        {
+            "name": "public_hotel_info_tool",
+            "description": "Retrieve public hotel info for guests",
+            "inputSchema": {"properties": {"business_id": {"type": "string"}}},
+            "annotations": {"tags": ["hotel", "public"], "examples": ["hotel address"]},
+        },
+        {
+            "name": "private_guest_agent_toggle",
+            "description": "Enable or disable the guest customer service agent",
+            "inputSchema": {"properties": {"business_id": {"type": "string"}, "enabled": {"type": "boolean"}}},
+            "annotations": {
+                "tags": ["management", "guest_agent"],
+                "examples": ["turn off guest agent"],
+                "channels": ["#gerencia", "#employee"],
+            },
+        },
+    ]
+
+    mock_tools_response = MagicMock()
+    mock_tools_response.status_code = 200
+    mock_tools_response.json.return_value = mixed_tools_payload
+
+    with TestClient(app) as client, patch("httpx.AsyncClient.get", new=AsyncMock(return_value=mock_tools_response)):
+        reg_res = client.post(
+            "/register/mcp",
+            params={
+                "url": "http://localhost:3002",
+                "channels": "#public,#employee",
+                "node_id": "mixed-mcp-server",
+            },
+        )
+        assert reg_res.status_code == 200
+
+        skills = client.get("/skills").json()
+        assert skills["public_hotel_info_tool"]["channels"] == ["#public", "#employee"]
+        assert skills["private_guest_agent_toggle"]["channels"] == ["#gerencia", "#employee"]
+
+        public_token = _mint_session_via_handshake(client, "guest-agent", ["#public", "#atencion"])
+        # Caller omits leading '#' to verify prefix normalization (gerencia == #gerencia)
+        manager_token = _mint_session_via_handshake(client, "employee-agent", ["gerencia", "reservas"])
+
+        # Public agent can discover public tool
+        pub_ok = client.post(
+            "/discover",
+            json={"session_token": public_token, "intent": "hotel address", "target_node": "public_hotel_info_tool", "filter_type": "tool"},
+        )
+        assert pub_ok.status_code == 200
+
+        # Public agent CANNOT discover (direct or semantic) or authorize private tool
+        pub_direct = client.post(
+            "/discover",
+            json={"session_token": public_token, "intent": "turn off guest agent", "target_node": "private_guest_agent_toggle", "filter_type": "tool"},
+        )
+        assert pub_direct.status_code == 403
+
+        pub_semantic = client.post(
+            "/discover",
+            json={"session_token": public_token, "intent": "enable or disable the guest customer service agent", "filter_type": "tool"},
+        )
+        if pub_semantic.status_code == 200:
+            assert pub_semantic.json()["match"]["tool"] != "private_guest_agent_toggle"
+        else:
+            assert pub_semantic.status_code == 404
+
+        pub_auth = client.post(
+            "/authorize",
+            json={
+                "session_token": public_token,
+                "intent": "turn off guest agent",
+                "tool": "private_guest_agent_toggle",
+                "target_node": "private_guest_agent_toggle",
+                "filter_type": "tool",
+                "args": {"business_id": "hotel-1", "enabled": False},
+            },
+        )
+        if pub_auth.status_code == 200:
+            assert pub_auth.json()["tool"] != "private_guest_agent_toggle"
+        else:
+            assert pub_auth.status_code == 404
+
+        # Manager agent (gerencia without '#') CAN discover AND authorize private tool
+        mgr_disc = client.post(
+            "/discover",
+            json={"session_token": manager_token, "intent": "turn off guest agent", "target_node": "private_guest_agent_toggle", "filter_type": "tool"},
+        )
+        assert mgr_disc.status_code == 200
+        assert mgr_disc.json()["match"]["tool"] == "private_guest_agent_toggle"
+
+        mgr_auth = client.post(
+            "/authorize",
+            json={
+                "session_token": manager_token,
+                "intent": "turn off guest agent",
+                "tool": "private_guest_agent_toggle",
+                "target_node": "private_guest_agent_toggle",
+                "filter_type": "tool",
+                "args": {"business_id": "hotel-1", "enabled": False},
+            },
+        )
+        assert mgr_auth.status_code == 200
+        assert mgr_auth.json()["tool"] == "private_guest_agent_toggle"
+        assert mgr_auth.json()["restricted_params"] == {"business_id": "hotel-1", "enabled": False}
+        assert mgr_auth.json()["det"]
+
+
+

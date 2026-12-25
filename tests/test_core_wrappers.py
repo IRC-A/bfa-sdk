@@ -236,4 +236,32 @@ def test_bfa_agent_parse_tool_output():
     assert "_schema_validation" not in res_ok
 
 
+def test_mcp_wrapper_per_tool_channels():
+    mcp_server = BFAMCP("Mixed MCP", version="1.0.0")
+
+    @mcp_server.tool(tags=["public"], examples=["public info"])
+    def public_tool() -> str:
+        """Public tool inheriting server channels."""
+        return "public"
+
+    @mcp_server.tool(
+        tags=["admin"],
+        examples=["private toggle"],
+        channels=["#gerencia", "#employee"],
+    )
+    def private_tool() -> str:
+        """Private tool restricted to specific channels."""
+        return "private"
+
+    client = TestClient(mcp_server.app)
+    res = client.get("/tools")
+    assert res.status_code == 200
+    by_name = {t["name"]: t for t in res.json()}
+    assert "channels" not in by_name["public_tool"]
+    assert "channels" not in by_name["public_tool"]["annotations"]
+    assert by_name["private_tool"]["channels"] == ["#gerencia", "#employee"]
+    assert by_name["private_tool"]["annotations"]["channels"] == ["#gerencia", "#employee"]
+
+
+
 
